@@ -1,0 +1,21 @@
+name: Standards review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number (leave empty to audit the whole repository)
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  standards:
+    uses: ./.github/workflows/review-shared.yml
+    with:
+      review: standards
+      blocking-severities: critical major
