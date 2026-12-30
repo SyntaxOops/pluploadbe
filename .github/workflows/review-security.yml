@@ -1,0 +1,21 @@
+name: Security review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number (leave empty to audit the whole repository)
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  security:
+    uses: ./.github/workflows/review-shared.yml
+    with:
+      review: security
+      blocking-severities: critical high

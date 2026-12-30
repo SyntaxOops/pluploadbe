@@ -1,0 +1,151 @@
+# Used by review-security.yml and review-standards.yml.
+#
+# 1. "review" asks an AI agent (.opencode/agents/review/<review>.md) to write review.md.
+# 2. "report" publishes review.md and fails the check if it lists blocking findings.
+#
+# They are separate jobs because the agent reads untrusted pull request code:
+# only the "report" job may write to GitHub.
+name: Shared review
+
+on:
+  workflow_call:
+    inputs:
+      review:
+        description: Which review to run, "security" or "standards"
+        required: true
+        type: string
+      blocking-severities:
+        description: Severities that fail the check, separated by spaces
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.inputs.pr || 'full-repo' }}
+  cancel-in-progress: true
+
+env:
+  REVIEW: ${{ inputs.review }}
+  # Empty when started manually without a number: the whole repository is audited.
+  PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+
+defaults:
+  run:
+    shell: bash # Unlike the default shell, this also fails when a command in a pipe fails.
+
+jobs:
+  review:
+    # Skip draft pull requests and pull requests from forks.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out trusted code
+        uses: actions/checkout@v4
+        with:
+          # The base branch, never the pull request's own code.
+          ref: ${{ github.event.pull_request.base.sha || github.ref }}
+          persist-credentials: false
+
+      - name: Download pull request diff
+        if: env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr diff "$PR_NUMBER" > pr.diff
+
+      - name: Install OpenCode
+        run: npm install --global @opencode/cli@2.7.0
+
+      - name: Run review
+        env:
+          MODEL: opencode/deepseek-v4.1-flash-free
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            opencode run --standalone --archived --model "$MODEL" --agent "review/$REVIEW" --file pr.diff \
+              "Review pull request #$PR_NUMBER. Its diff is attached as pr.diff; this checkout is the trusted base branch. End with the $REVIEW-verdict marker." \
+              > review.md
+          else
+            opencode run --standalone --archived --model "$MODEL" --agent "review/$REVIEW" \
+              "Audit the entire repository. No diff is attached: inspect the code directly. End with the $REVIEW-verdict marker." \
+              > review.md
+          fi
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.review }}-review
+          path: review.md
+          retention-days: 30
+
+  report:
+    needs: review
+    # Run even if the review failed: GitHub counts a skipped job as passed.
+    # Drafts and forks are skipped on purpose, see the "review" job.
+    if: always() && needs.review.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Fail if the review did not finish
+        if: needs.review.result != 'success'
+        run: |
+          echo "::error::$GITHUB_WORKFLOW did not finish. Check the \"review\" job, then re-run the failed jobs."
+          exit 1
+
+      - name: Download report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.review }}-review
+
+      - name: Show report in job summary
+        run: cat review.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update pull request comment
+        if: env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The hidden marker lets the next run find this comment and update it.
+          marker="<!-- deepseek-$REVIEW-review -->"
+          { echo "$marker"; echo; cat review.md; } > comment.md
+
+          api="repos/$GITHUB_REPOSITORY/issues"
+          comment_id=$(gh api --paginate "$api/$PR_NUMBER/comments" \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | sed -n '1p')
+
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "$api/comments/$comment_id" -F body=@comment.md > /dev/null
+          else
+            gh api --method POST "$api/$PR_NUMBER/comments" -F body=@comment.md > /dev/null
+          fi
+
+      - name: Fail on blocking findings
+        env:
+          BLOCKING_SEVERITIES: ${{ inputs.blocking-severities }}
+        run: |
+          # The agent ends its report with a line like this one:
+          # <!-- security-verdict: {"critical":0,"high":1,"medium":2,"low":0} -->
+          verdict=$(sed -n "s/.*<!-- *$REVIEW-verdict: *\({.*}\) *-->.*/\1/p" review.md | tail -n 1)
+
+          # Only an explicit 0 passes, so a missing or broken verdict blocks too.
+          problems=""
+          for severity in $BLOCKING_SEVERITIES; do
+            count=$(jq ".$severity" <<< "$verdict" || true)
+            if [ "$count" != "0" ]; then
+              problems="$problems $severity=${count:-unknown}"
+            fi
+          done
+
+          if [ -z "$problems" ]; then
+            echo "No blocking findings."
+          elif [ -n "$PR_NUMBER" ]; then
+            echo "::error::$GITHUB_WORKFLOW is blocking this pull request:$problems. See the pull request comment."
+            exit 1
+          else
+            echo "::warning::$GITHUB_WORKFLOW needs attention:$problems. See the job summary."
+          fi
