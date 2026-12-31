@@ -85,11 +85,17 @@ jobs:
             prompt="Audit the entire repository. No diff is attached: inspect the code directly. End with the $REVIEW-verdict marker."
           fi
 
-          # The free OrcaRouter model is limited to 10 requests per minute. Back off
-          # and retry so a short burst of requests does not fail the whole review.
+          # OrcaRouter's free tier is limited to 10 requests per minute and can be
+          # temporarily saturated, so retry those failures with backoff. Permanent
+          # errors (ineligible account, bad key) fail immediately.
           for attempt in 1 2 3; do
-            if opencode run "${args[@]}" "$prompt" > review.md; then
+            if opencode run "${args[@]}" "$prompt" > review.md 2> review.err; then
+              rm -f review.err
               exit 0
+            fi
+            cat review.err >&2
+            if grep -qiE 'not available to this account|invalid api key|incorrect api key|model unavailable|unauthori[sz]ed|forbidden' review.err; then
+              exit 1
             fi
             if [ "$attempt" -lt 3 ]; then
               delay=$((attempt * 30))
