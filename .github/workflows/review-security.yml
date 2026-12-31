@@ -19,3 +19,5 @@ jobs:
     with:
       review: security
       blocking-severities: critical high
+    secrets:
+      ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
