@@ -101,6 +101,11 @@ jobs:
               exit 0
             fi
             cat review.err >&2
+            # Starting again rarely helps when the review is too large.
+            if grep -qi 'prompt is longer than the free tier' review.err; then
+              echo "::error::This review is too large for OrcaRouter's free tier. Make the pull request smaller or add credit to the OrcaRouter account."
+              exit 1
+            fi
             if grep -qiE 'not available to this account|invalid api key|incorrect api key|model unavailable|unauthori[sz]ed|forbidden' review.err; then
               exit 1
             fi
