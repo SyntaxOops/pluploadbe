@@ -19,3 +19,5 @@ jobs:
     with:
       review: standards
       blocking-severities: critical major
+    secrets:
+      ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}

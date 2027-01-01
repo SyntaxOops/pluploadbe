@@ -1,4 +1,5 @@
 # Used by review-security.yml and review-standards.yml.
+# Requires a repository secret named ORCAROUTER_API_KEY (an OrcaRouter API key).
 #
 # 1. "review" asks an AI agent (.opencode/agents/review/<review>.md) to write review.md.
 # 2. "report" publishes review.md and fails the check if it lists blocking findings.
@@ -18,6 +19,10 @@ on:
         description: Severities that fail the check, separated by spaces
         required: true
         type: string
+    secrets:
+      ORCAROUTER_API_KEY:
+        description: OrcaRouter API key for the review model
+        required: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.inputs.pr || 'full-repo' }}
@@ -46,7 +51,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Check out trusted code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # The base branch, never the pull request's own code.
           ref: ${{ github.event.pull_request.base.sha || github.ref }}
@@ -63,20 +68,45 @@ jobs:
 
       - name: Run review
         env:
-          MODEL: opencode/deepseek-v4.1-flash-free
+          # OrcaRouter is a built-in OpenCode provider; its key is read from ORCAROUTER_API_KEY.
+          MODEL: orcarouter/deepseek/deepseek-v4.1-flash-1214-free
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
         run: |
-          if [ -n "$PR_NUMBER" ]; then
-            opencode run --standalone --archived --model "$MODEL" --agent "review/$REVIEW" --file pr.diff \
-              "Review pull request #$PR_NUMBER. Its diff is attached as pr.diff; this checkout is the trusted base branch. End with the $REVIEW-verdict marker." \
-              > review.md
-          else
-            opencode run --standalone --archived --model "$MODEL" --agent "review/$REVIEW" \
-              "Audit the entire repository. No diff is attached: inspect the code directly. End with the $REVIEW-verdict marker." \
-              > review.md
+          if [ -z "$ORCAROUTER_API_KEY" ]; then
+            echo "::error::ORCAROUTER_API_KEY is not set. Add it as a repository secret."
+            exit 1
           fi
 
+          args=(--standalone --archived --model "$MODEL" --agent "review/$REVIEW")
+          if [ -n "$PR_NUMBER" ]; then
+            args+=(--file pr.diff)
+            prompt="Review pull request #$PR_NUMBER. Its diff is attached as pr.diff; this checkout is the trusted base branch. End with the $REVIEW-verdict marker."
+          else
+            prompt="Audit the entire repository. No diff is attached: inspect the code directly. End with the $REVIEW-verdict marker."
+          fi
+
+          # OrcaRouter's free tier is limited to 10 requests per minute and can be
+          # temporarily saturated, so retry those failures with backoff. Permanent
+          # errors (ineligible account, bad key) fail immediately.
+          for attempt in 1 2 3; do
+            if opencode run "${args[@]}" "$prompt" > review.md 2> review.err; then
+              rm -f review.err
+              exit 0
+            fi
+            cat review.err >&2
+            if grep -qiE 'not available to this account|invalid api key|incorrect api key|model unavailable|unauthori[sz]ed|forbidden' review.err; then
+              exit 1
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 30))
+              echo "::warning::Review attempt $attempt failed; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          exit 1
+
       - name: Upload report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.review }}-review
           path: review.md
@@ -98,7 +128,7 @@ jobs:
           exit 1
 
       - name: Download report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.review }}-review
 
