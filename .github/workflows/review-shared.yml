@@ -1,11 +1,15 @@
 # Used by review-security.yml and review-standards.yml.
 # Requires a repository secret named ORCAROUTER_API_KEY (an OrcaRouter API key).
 #
+# For a pull request:
 # 1. "review" asks an AI agent (.opencode/agents/review/<review>.md) to write review.md.
-# 2. "report" publishes review.md and fails the check if it lists blocking findings.
-#
+# 2. "report" comments on the pull request and fails the check if there are blocking findings.
 # They are separate jobs because the agent reads untrusted pull request code:
 # only the "report" job may write to GitHub.
+#
+# For the whole repository (started manually without a pull request number):
+# "audit" runs the same agent and publishes the result as an issue (standards)
+# or as private alerts in the Security tab (security).
 name: Shared review
 
 on:
@@ -16,7 +20,7 @@ on:
         required: true
         type: string
       blocking-severities:
-        description: Severities that fail the check, separated by spaces
+        description: Severities that block a pull request, separated by spaces
         required: true
         type: string
     secrets:
@@ -39,9 +43,9 @@ defaults:
 
 jobs:
   review:
-    # Skip draft pull requests and pull requests from forks.
+    # Skip audits, draft pull requests and pull requests from forks.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      github.event.inputs.pr ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
@@ -50,7 +54,9 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: Check out trusted code
+      # "&name" saves a step so that the "audit" job can repeat it with "*name".
+      - &checkout
+        name: Check out trusted code
         uses: actions/checkout@v7
         with:
           # The base branch, never the pull request's own code.
@@ -58,15 +64,16 @@ jobs:
           persist-credentials: false
 
       - name: Download pull request diff
-        if: env.PR_NUMBER != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh pr diff "$PR_NUMBER" > pr.diff
 
-      - name: Install OpenCode
+      - &install-opencode
+        name: Install OpenCode
         run: npm install --global @opencode/cli@2.7.0
 
-      - name: Run review
+      - &run-review
+        name: Run review
         env:
           # OrcaRouter is a built-in OpenCode provider; its key is read from ORCAROUTER_API_KEY.
           MODEL: orcarouter/deepseek/deepseek-v4.1-flash-1214-free
@@ -115,7 +122,7 @@ jobs:
   report:
     needs: review
     # Run even if the review failed: GitHub counts a skipped job as passed.
-    # Drafts and forks are skipped on purpose, see the "review" job.
+    # Audits, drafts and forks are skipped on purpose, see the "review" job.
     if: always() && needs.review.result != 'skipped'
     runs-on: ubuntu-latest
     permissions:
@@ -135,14 +142,48 @@ jobs:
       - name: Show report in job summary
         run: cat review.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Look for blocking findings
+        id: verdict
+        env:
+          BLOCKING_SEVERITIES: ${{ inputs.blocking-severities }}
+        run: |
+          # The agent ends its report with a line like this one:
+          # <!-- security-verdict: {"critical":0,"high":1,"medium":2,"low":0} -->
+          verdict=$(sed -n "s/.*<!-- *$REVIEW-verdict: *\({.*}\) *-->.*/\1/p" review.md | tail -n 1)
+
+          # Only an explicit 0 passes, so a missing or broken verdict blocks too.
+          blocking=""
+          for severity in $BLOCKING_SEVERITIES; do
+            count=$(jq ".$severity | numbers" <<< "$verdict" || true)
+            if [ "$count" != "0" ]; then
+              blocking="$blocking, $severity: ${count:-unknown}"
+            fi
+          done
+          echo "blocking=${blocking#, }" >> "$GITHUB_OUTPUT"
+
       - name: Create or update pull request comment
-        if: env.PR_NUMBER != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          BLOCKING: ${{ steps.verdict.outputs.blocking }}
         run: |
           # The hidden marker lets the next run find this comment and update it.
           marker="<!-- deepseek-$REVIEW-review -->"
-          { echo "$marker"; echo; cat review.md; } > comment.md
+          if [ -n "$BLOCKING" ]; then
+            result="❌ **This review blocks the pull request** ($BLOCKING)"
+          else
+            result="✅ **Passed:** no blocking findings"
+          fi
+
+          # Show the title and the severity table, and fold everything from the
+          # second heading on.
+          {
+            printf '%s\n\n%s\n\n' "$marker" "$result"
+            awk '
+              /^###? / && ++headings == 2 { print "<details>\n<summary>Show the findings</summary>\n" }
+              { print }
+              END { if (headings >= 2) print "\n</details>" }
+            ' review.md
+          } > comment.md
 
           api="repos/$GITHUB_REPOSITORY/issues"
           comment_id=$(gh api --paginate "$api/$PR_NUMBER/comments" \
@@ -155,27 +196,64 @@ jobs:
           fi
 
       - name: Fail on blocking findings
+        if: steps.verdict.outputs.blocking != ''
         env:
-          BLOCKING_SEVERITIES: ${{ inputs.blocking-severities }}
+          BLOCKING: ${{ steps.verdict.outputs.blocking }}
         run: |
-          # The agent ends its report with a line like this one:
-          # <!-- security-verdict: {"critical":0,"high":1,"medium":2,"low":0} -->
-          verdict=$(sed -n "s/.*<!-- *$REVIEW-verdict: *\({.*}\) *-->.*/\1/p" review.md | tail -n 1)
+          echo "::error::$GITHUB_WORKFLOW is blocking this pull request ($BLOCKING). See the pull request comment."
+          exit 1
 
-          # Only an explicit 0 passes, so a missing or broken verdict blocks too.
-          problems=""
-          for severity in $BLOCKING_SEVERITIES; do
-            count=$(jq ".$severity" <<< "$verdict" || true)
-            if [ "$count" != "0" ]; then
-              problems="$problems $severity=${count:-unknown}"
-            fi
-          done
+  audit:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.pr == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      security-events: write
+    steps:
+      - *checkout
+      - *install-opencode
+      - *run-review
 
-          if [ -z "$problems" ]; then
-            echo "No blocking findings."
-          elif [ -n "$PR_NUMBER" ]; then
-            echo "::error::$GITHUB_WORKFLOW is blocking this pull request:$problems. See the pull request comment."
+      - name: Create or update the audit issue
+        if: inputs.review == 'standards'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Standards audit
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+          if ! grep -q "$REVIEW-verdict:" review.md; then
+            echo "::error::The report is incomplete. Run the audit again."
             exit 1
-          else
-            echo "::warning::$GITHUB_WORKFLOW needs attention:$problems. See the job summary."
           fi
+
+          # GitHub allows 65,536 characters in an issue; the run page has the full report.
+          {
+            printf 'Audit of %s. [Full report](%s)\n\n' "$GITHUB_SHA" "$RUN_URL"
+            head -c 60000 review.md
+          } > issue.md
+
+          api="repos/$GITHUB_REPOSITORY/issues"
+          issue_number=$(gh api --paginate "$api?state=open&creator=github-actions%5Bbot%5D" \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" | sed -n '1p')
+
+          if [ -n "$issue_number" ]; then
+            gh api --method PATCH "$api/$issue_number" -F body=@issue.md > /dev/null
+          else
+            gh api --method POST "$api" -f title="$TITLE" -F body=@issue.md > /dev/null
+          fi
+
+      # Anyone can read the log, summary and files of a run in a public repository,
+      # so a security report must only go to the Security tab.
+      - name: Convert the security report to alerts
+        if: inputs.review == 'security'
+        run: php .github/scripts/security-report-to-sarif.php review.md security.sarif
+
+      - name: Upload the alerts to the Security tab
+        if: inputs.review == 'security'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: security.sarif
+          category: ai-security-audit
