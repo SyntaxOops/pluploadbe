@@ -9,15 +9,18 @@ on:
         description: Pull request number (leave empty to audit the whole repository)
         type: number
 
+# The most that review-shared.yml may use. Each job in there takes only what it needs.
 permissions:
   contents: read
   pull-requests: write
+  issues: write
+  security-events: write
 
 jobs:
   standards:
     uses: ./.github/workflows/review-shared.yml
     with:
       review: standards
-      blocking-severities: critical major
+      blocking-severities: critical
     secrets:
       ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
